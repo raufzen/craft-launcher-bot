@@ -31,6 +31,7 @@ GEN_CLI = os.path.join(GEN_DIR, "gen_cli.py")
 CONFIG_PATH = os.path.join(BASE, "config.json")
 USERS_PATH = os.path.join(BASE, "users.json")
 STATE_PATH = os.path.join(BASE, "state.json")
+POOL_PATH = os.path.join(BASE, "pool_accounts.json")
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 CODE_RE = re.compile(r"^#?FREEFIRE[A-Za-z0-9]+$|^[A-Za-z0-9_\-]{4,64}$", re.I)
@@ -80,8 +81,52 @@ if os.environ.get("ADMIN_IDS") is not None:
     CFG["admin_ids"] = [int(x) for x in re.findall(r"\d+", os.environ["ADMIN_IDS"])]
 
 USERS = load_json(USERS_PATH, {})
-STATE = load_json(STATE_PATH, {"gen_day": "", "gen_count": 0,
+STATE = load_json(STATE_PATH, {"gen_day": "", "gen_count": 0, "pool_index": 0,
                                "default_seconds": CFG["default_seconds"]})
+
+
+def _load_pool():
+    pool = load_json(POOL_PATH, [])
+    if pool:
+        return pool
+    raw = os.environ.get("ACCOUNT_POOL")
+    if raw:
+        try:
+            return json.loads(raw)
+        except Exception:
+            log("ACCOUNT_POOL env parse failed")
+    # chunked env vars: ACCOUNT_POOL_1, ACCOUNT_POOL_2, ...
+    chunks = []
+    i = 1
+    while True:
+        chunk = os.environ.get("ACCOUNT_POOL_%d" % i)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        i += 1
+    if chunks:
+        try:
+            return json.loads("".join(chunks))
+        except Exception:
+            log("ACCOUNT_POOL_* env parse failed")
+    return []
+
+
+POOL = _load_pool()
+
+
+def pool_left():
+    return max(0, len(POOL) - int(STATE.get("pool_index", 0)))
+
+
+def pool_take():
+    idx = int(STATE.get("pool_index", 0))
+    if idx >= len(POOL):
+        return None
+    acc = POOL[idx]
+    STATE["pool_index"] = idx + 1
+    save_json(STATE_PATH, STATE)
+    return dict(acc)
 
 
 # ─────────────────────────── quota ────────────────────────────
@@ -351,14 +396,20 @@ async def handle_run(chat, uid, code, seconds):
 
         acc, info, reason = None, {}, None
         for attempt in (1, 2):
-            acc = await generate_account("IND", "RX")
+            acc = pool_take()
+            source = "pool"
             if not acc:
-                log("GEN failed attempt=%d" % attempt)
+                acc = await generate_account("IND", "RX")
+                source = "gen"
+            if not acc:
+                log("NO ACCOUNT attempt=%d (pool_empty, gen_failed)" % attempt)
                 if attempt == 1:
                     continue
                 break
-            await gen_take()
-            log("GEN ok uid=%s game=%s" % (acc.get("uid"), acc.get("game_uid")))
+            if source == "gen":
+                await gen_take()
+            log("ACC source=%s uid=%s game=%s pool_left=%d" % (
+                source, acc.get("uid"), acc.get("game_uid"), pool_left()))
             # give Garena a moment to release the session the generator used
             await asyncio.sleep(4 if attempt == 1 else 1)
 
@@ -379,7 +430,11 @@ async def handle_run(chat, uid, code, seconds):
             log("RETRY with a new account after login issue")
 
         if not acc:
-            await BOT.send(chat, "⚠️ Account generate nahi hua (Garena ne jawab nahi diya). Dobara try karein.")
+            await BOT.send(chat, (
+                "⚠️ <b>Account available nahi</b>\n%s\n"
+                "Pool khatam hai aur naya account bhi nahi bana.\n"
+                "Admin se refill karwayein: %s"
+            ) % (LINE, CFG["contact"]), parse_mode="HTML")
             return
 
         text = fmt_run(acc, info, reason, seconds,
@@ -450,8 +505,10 @@ async def handle(update):
             "📊 <b>Aapka quota</b>\n%s\n"
             "🎁 Free runs (aaj): <b>%d</b>/%d\n"
             "💎 Credits: <b>%d</b>\n"
+            "📦 Bot pool: <b>%d</b> accounts\n"
             "%s\n<i>1 run = 1 credit (free ke baad)</i>"
-        ) % (LINE, free_left, int(CFG["free_daily"]), credits, LINE), parse_mode="HTML")
+        ) % (LINE, free_left, int(CFG["free_daily"]), credits, pool_left(), LINE),
+            parse_mode="HTML")
         return
 
     if low.startswith("/credit"):
@@ -507,9 +564,11 @@ async def handle(update):
         await BOT.send(chat, (
             "📈 <b>Stats</b>\n%s\n"
             "👥 Users: <b>%d</b>\n"
-            "🏭 Accounts aaj: <b>%d</b>/%d\n"
+            "📦 Pool baqi: <b>%d</b>/%d\n"
+            "🏭 Generate aaj: <b>%d</b>/%d\n"
             "⚙️ Default session: <b>%ss</b>"
-        ) % (LINE, len(USERS), gen_used(), int(CFG["daily_gen_cap"]),
+        ) % (LINE, len(USERS), pool_left(), len(POOL), gen_used(),
+             int(CFG["daily_gen_cap"]),
              STATE.get("default_seconds", CFG["default_seconds"])), parse_mode="HTML")
         return
 
@@ -551,6 +610,8 @@ async def health_server(port):
         return web.json_response({
             "ok": True,
             "users": len(USERS),
+            "pool_left": pool_left(),
+            "pool_total": len(POOL),
             "gen_today": gen_used(),
             "running": bool(CURRENT.get("proc")),
         })
@@ -590,8 +651,9 @@ async def main():
     await BOT.start()
     me = await BOT.call("getMe")
     log("bot online: @%s" % ((me or {}).get("username")))
-    log("admins: %s | free/day: %s | gen cap: %s" % (
-        CFG.get("admin_ids") or "everyone", CFG["free_daily"], CFG["daily_gen_cap"]))
+    log("admins: %s | free/day: %s | gen cap: %s | pool: %d/%d" % (
+        CFG.get("admin_ids") or "everyone", CFG["free_daily"], CFG["daily_gen_cap"],
+        pool_left(), len(POOL)))
     port = os.environ.get("PORT")
     if port:
         try:

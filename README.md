@@ -54,7 +54,11 @@ launcher/run_match.py  CLI wrapper + OAuth IP probe/retry
 
 ## Notes
 
-- Accounts are **never saved**: one fresh account per run.
+- Accounts are **never saved per user**: each run takes the next unused account
+  from the pool (`pool_accounts.json` locally / `ACCOUNT_POOL[_N]` env on Render).
+- The pool is refilled with `gen/batch.py <target>`.
+- On Render's datacenter IP the generator is usually blocked, which is why the
+  bot prefers the pre-loaded pool.
 - Quota: free runs per day, then 1 credit per run (admin can credit).
 - State (`users.json`, `state.json`) lives on the container disk, so it resets
   on deploy/restart (Render free has no persistent disk).

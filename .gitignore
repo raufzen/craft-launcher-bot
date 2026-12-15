@@ -2,6 +2,7 @@ config.json
 state.json
 accounts.json
 users.json
+pool_accounts.json
 __pycache__/
 *.pyc
 *.log
