@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Telegram bot for the FF Craftland launcher.
+"""FF Craftland Launcher Bot.
 
-User sends only a map code; the bot logs in with a saved account, builds the
-MATCH-START packet, joins the room and reports what happened.
+Flow per request:
+  1. quota check  (free runs/day, then credits)
+  2. fresh guest account generated for THAT user (not saved)
+  3. launcher logs in, sends MATCH-START, joins the room
+  4. result reported (joined / reason)
 
-Run:  python3 tg_bot.py
-Deps: aiohttp (already used by the other bots)
-
+Env: TELEGRAM_TOKEN, ADMIN_IDS, FREE_DAILY, MAX_SECONDS, DAILY_GEN_CAP
 CREATE BY RAUFZEN · t.me/buildwithrauf
 """
 
 import asyncio
+import datetime
 import html
 import json
 import os
@@ -23,24 +25,34 @@ import aiohttp
 BASE = os.path.dirname(os.path.abspath(__file__))
 LAUNCHER = os.path.join(BASE, "launcher")
 RUNNER = os.path.join(LAUNCHER, "run_match.py")
+GEN_DIR = os.path.join(BASE, "gen")
+GEN_CLI = os.path.join(GEN_DIR, "gen_cli.py")
+
 CONFIG_PATH = os.path.join(BASE, "config.json")
-ACCOUNTS_PATH = os.path.join(BASE, "accounts.json")
+USERS_PATH = os.path.join(BASE, "users.json")
 STATE_PATH = os.path.join(BASE, "state.json")
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-CODE_RE = re.compile(r"^(?:#?FREEFIRE)?[A-Za-z0-9_\-]{4,64}$", re.I)
+CODE_RE = re.compile(r"^#?FREEFIRE[A-Za-z0-9]+$|^[A-Za-z0-9_\-]{4,64}$", re.I)
 
 DEFAULTS = {
     "token": "",
     "admin_ids": [],
-    "default_seconds": 60,
+    "default_seconds": 90,
     "max_seconds": 900,
+    "free_daily": 3,
+    "daily_gen_cap": 60,
     "branding": "CREATE BY RAUFZEN",
     "contact": "https://t.me/buildwithrauf",
 }
 
+LINE = "━━━━━━━━━━━━━━━━━━━━"
 
-# ─────────────────────────── storage ────────────────────────────
+
+def log(msg):
+    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
 def load_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -58,36 +70,76 @@ def save_json(path, data):
 
 CFG = {**DEFAULTS, **load_json(CONFIG_PATH, {})}
 CFG["token"] = os.environ.get("TELEGRAM_TOKEN", "").strip() or CFG.get("token", "")
+for _k in ("free_daily", "max_seconds", "daily_gen_cap", "default_seconds"):
+    if os.environ.get(_k.upper()):
+        try:
+            CFG[_k] = int(os.environ[_k.upper()])
+        except ValueError:
+            pass
 if os.environ.get("ADMIN_IDS") is not None:
     CFG["admin_ids"] = [int(x) for x in re.findall(r"\d+", os.environ["ADMIN_IDS"])]
-ACCOUNTS = load_json(ACCOUNTS_PATH, [])
-ACCOUNTS_SEEDED = False
-if not ACCOUNTS and os.environ.get("SEED_ACCOUNTS"):
-    try:
-        ACCOUNTS = json.loads(os.environ["SEED_ACCOUNTS"])
-        ACCOUNTS_SEEDED = bool(ACCOUNTS)
-    except Exception:
-        ACCOUNTS = []
-STATE = load_json(STATE_PATH, {"default_seconds": CFG["default_seconds"],
-                               "last_account": -1})
+
+USERS = load_json(USERS_PATH, {})
+STATE = load_json(STATE_PATH, {"gen_day": "", "gen_count": 0,
+                               "default_seconds": CFG["default_seconds"]})
 
 
-def mask(pw):
-    if len(pw) <= 6:
-        return "***"
-    return pw[:4] + "*" * 6 + pw[-3:]
+# ─────────────────────────── quota ────────────────────────────
+def _today():
+    return datetime.date.today().isoformat()
 
 
-def pick_account(index=None):
-    if not ACCOUNTS:
-        return None
-    if index is not None:
-        if 1 <= index <= len(ACCOUNTS):
-            return ACCOUNTS[index - 1]
-        return None
-    STATE["last_account"] = (int(STATE.get("last_account", -1)) + 1) % len(ACCOUNTS)
+def user_rec(uid):
+    rec = USERS.setdefault(str(uid), {"credits": 0, "free_date": "", "free_used": 0})
+    if rec.get("free_date") != _today():
+        rec["free_date"] = _today()
+        rec["free_used"] = 0
+    return rec
+
+
+def is_admin(uid):
+    return uid in (CFG.get("admin_ids") or [])
+
+
+def quota(uid):
+    rec = user_rec(uid)
+    free_left = max(0, int(CFG["free_daily"]) - int(rec.get("free_used", 0)))
+    return free_left, int(rec.get("credits", 0))
+
+
+def spend(uid):
+    """Returns 'admin' / 'free' / 'credit' / None (nothing left)."""
+    if is_admin(uid):
+        return "admin"
+    rec = user_rec(uid)
+    if rec["free_used"] < int(CFG["free_daily"]):
+        rec["free_used"] += 1
+        save_json(USERS_PATH, USERS)
+        return "free"
+    if rec.get("credits", 0) >= 1:
+        rec["credits"] -= 1
+        save_json(USERS_PATH, USERS)
+        return "credit"
+    return None
+
+
+def gen_budget():
+    if STATE.get("gen_day") != _today():
+        STATE["gen_day"] = _today()
+        STATE["gen_count"] = 0
+    return int(STATE["gen_count"]) < int(CFG["daily_gen_cap"])
+
+
+def gen_used():
+    if STATE.get("gen_day") != _today():
+        return 0
+    return int(STATE.get("gen_count", 0))
+
+
+async def gen_take():
+    STATE["gen_count"] = gen_used() + 1
+    STATE["gen_day"] = _today()
     save_json(STATE_PATH, STATE)
-    return ACCOUNTS[STATE["last_account"]]
 
 
 # ─────────────────────────── telegram ────────────────────────────
@@ -98,7 +150,7 @@ class Tg:
 
     async def start(self):
         self.session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=60))
+            timeout=aiohttp.ClientTimeout(total=70))
 
     async def close(self):
         if self.session:
@@ -111,13 +163,18 @@ class Tg:
                     data = await r.json(content_type=None)
                     if data.get("ok"):
                         return data.get("result")
-                    if data.get("error_code") == 429:
+                    code = data.get("error_code")
+                    if code == 429:
                         await asyncio.sleep(int((data.get("parameters") or {}).get("retry_after", 3)))
                         continue
-                    if data.get("error_code") == 400 and params.get("parse_mode"):
+                    desc = data.get("description") or ""
+                    if code == 400 and "not modified" in desc:
+                        return None
+                    if code == 400 and params.get("parse_mode"):
+                        log("TG-HTML %s: %s" % (method, desc[:120]))
                         params.pop("parse_mode", None)
                         continue
-                    log("TG-ERR %s %s" % (method, str(data)[:200]))
+                    log("TG-ERR %s %s" % (method, str(data)[:180]))
                     return None
             except Exception as e:
                 log("TG-EXC %s %s" % (method, type(e).__name__))
@@ -134,149 +191,215 @@ class Tg:
                                disable_web_page_preview=True, **kw)
 
 
-def log(msg):
-    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+BOT = None
 
 
-# ─────────────────────────── launcher run ────────────────────────
+# ─────────────────────────── launcher / generator ────────────────────────────
 JOBS = asyncio.Lock()
 CURRENT = {"proc": None, "chat": None, "started": 0}
+COOLDOWN = {}
 
 
-async def run_launcher(chat_id, code, seconds, account):
-    async with JOBS:
-        msg = await BOT.send(chat_id, (
-            "⏳ <b>Run start</b>\n"
-            "▸ Code: <code>%s</code>\n"
-            "▸ Account: <code>%s</code>\n"
-            "▸ Session: %ss\n\n"
-            "<i>Login → MATCH-START → UDP join…</i>"
-        ) % (html.escape(code), html.escape(account["uid"]), int(seconds)),
-            parse_mode="HTML")
+async def _read_lines(proc, on_line, max_lines=400):
+    buf = []
+    while True:
+        raw = await proc.stdout.readline()
+        if not raw:
+            break
+        line = ANSI.sub("", raw.decode("utf-8", "ignore")).rstrip()
+        if not line:
+            continue
+        on_line(line)
+        buf.append(line)
+        if len(buf) > max_lines:
+            buf.pop(0)
+    return buf
 
-        log("RUN chat=%s code=%s acc=%s secs=%s" % (chat_id, code, account["uid"], seconds))
 
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-u", RUNNER,
-            account["uid"], account["password"], code or "-", str(seconds),
-            cwd=LAUNCHER,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        CURRENT.update(proc=proc, chat=chat_id, started=time.time())
+async def generate_account(region="IND", prefix="RAUFZEN", timeout=300):
+    acc = {}
 
-        lines = []
-        info = {}
-        reason = None
+    def on_line(line):
+        if line.startswith("GEN "):
+            try:
+                acc.update(json.loads(line[4:]))
+            except Exception:
+                pass
 
-        async def pump():
-            nonlocal reason
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
-                line = ANSI.sub("", raw.decode("utf-8", "ignore")).rstrip()
-                if not line:
-                    continue
-                lines.append(line)
-                if len(lines) > 400:
-                    lines.pop(0)
-
-                if "account=" in line and "nick=" in line:
-                    m = re.search(r"account=(\d+)\s+nick='([^']*)'", line)
-                    if m:
-                        info["account"] = m.group(1)
-                        info["nick"] = m.group(2)
-                m = re.search(r"room_code\s*:\s*'([^']*)'", line)
-                if m:
-                    info["room_code"] = m.group(1)
-                m = re.search(r"room_name\s*:\s*'([^']*)'", line)
-                if m:
-                    info["room_name"] = m.group(1)
-                m = re.search(r"match_id\s*:\s*(\d+)", line)
-                if m:
-                    info["match_id"] = m.group(1)
-                if "UDP server received" in line:
-                    info["udp"] = True
-                if "no UDP server" in line:
-                    reason = "Room/server ne reply nahi kiya (code band ya invalid?)"
-                if "HELLO echo] not received" in line:
-                    reason = "UDP HELLO ka jawab nahi aaya (server busy/protocol mismatch)"
-                if "cmd=176 NOT received" in line or "cmd=176 never arrived" in line:
-                    reason = "Join confirm (cmd=176) nahi aaya"
-                if line.startswith("FATAL"):
-                    reason = line[6:].strip()[:200]
-                if line.startswith("PIN ") and "FAILED" in line:
-                    reason = "Garena OAuth host reachable nahi (network issue)"
-                m = re.search(r"RESULT: joined=(\w+)", line)
-                if m:
-                    info["joined"] = (m.group(1) == "True")
-                if "login failed" in line:
-                    reason = "Login fail (uid/password ya network)"
-                if "OAuth" in line and "HTTP" in line:
-                    reason = line[:200]
-
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-u", GEN_CLI, region, prefix,
+        cwd=GEN_DIR, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT)
+    try:
+        await asyncio.wait_for(_read_lines(proc, on_line), timeout=timeout)
+        await asyncio.wait_for(proc.wait(), timeout=20)
+    except asyncio.TimeoutError:
         try:
-            await asyncio.wait_for(pump(), timeout=seconds + 180)
-            await asyncio.wait_for(proc.wait(), timeout=30)
-        except asyncio.TimeoutError:
-            reason = "Timeout — launcher ne jawab nahi diya"
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        except asyncio.CancelledError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            raise
-        finally:
-            CURRENT.update(proc=None, chat=None)
+            proc.kill()
+        except Exception:
+            pass
+    return acc or None
 
-        joined = bool(info.get("joined"))
-        head = "✅ <b>JOINED</b>" if joined else "❌ <b>Join nahi hua</b>"
-        rows = [head, ""]
-        if info.get("nick"):
-            rows.append("▸ Account: <b>%s</b> (<code>%s</code>)" % (
-                html.escape(info["nick"]), html.escape(info["account"])))
-        if info.get("room_code"):
-            rows.append("▸ Room: <code>%s</code> · %s" % (
-                html.escape(info["room_code"]), html.escape(info.get("room_name") or "-")))
-        if info.get("match_id"):
-            rows.append("▸ Match ID: <code>%s</code>" % info["match_id"])
-        rows.append("▸ Session: %ss" % int(seconds))
-        if not joined and reason:
-            rows.append("\n⚠️ %s" % html.escape(reason))
-        if joined:
-            rows.append("\n<i>Account room me hai.</i>")
-        rows.append("\n<i>%s · %s</i>" % (CFG["branding"], CFG["contact"]))
 
-        text = "\n".join(rows)
+async def run_launcher(acc, code, seconds):
+    info = {}
+    reason = [None]
+
+    def on_line(line):
+        if "account=" in line and "nick='" in line:
+            m = re.search(r"account=(\d+)\s+nick='([^']*)'", line)
+            if m:
+                info["account"], info["nick"] = m.group(1), m.group(2)
+        m = re.search(r"room_code\s*:\s*'([^']*)'", line)
+        if m:
+            info["room_code"] = m.group(1)
+        m = re.search(r"room_name\s*:\s*'([^']*)'", line)
+        if m:
+            info["room_name"] = m.group(1)
+        m = re.search(r"match_id\s*:\s*(\d+)", line)
+        if m:
+            info["match_id"] = m.group(1)
+        if "no UDP server" in line:
+            reason[0] = "Room ne reply nahi diya — code band/invalid hai"
+        elif "HELLO echo] not received" in line:
+            reason[0] = "UDP HELLO ka jawab nahi aaya — dobara try karein"
+        elif "cmd=176 NOT received" in line or "cmd=176 never arrived" in line:
+            reason[0] = "Join confirm nahi aaya"
+        elif "login failed" in line:
+            reason[0] = "Login fail — account/network"
+        elif line.startswith("FATAL"):
+            reason[0] = line[6:].strip()[:180]
+        elif "PIN " in line and "FAILED" in line:
+            reason[0] = "Garena host reachable nahi"
+        m = re.search(r"RESULT: joined=(\w+)", line)
+        if m:
+            info["joined"] = m.group(1) == "True"
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-u", RUNNER, acc["uid"], acc["password"],
+        code or "-", str(seconds),
+        cwd=LAUNCHER, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT)
+    CURRENT.update(proc=proc, started=time.time())
+    try:
+        await asyncio.wait_for(_read_lines(proc, on_line), timeout=seconds + 240)
+        await asyncio.wait_for(proc.wait(), timeout=20)
+    except asyncio.TimeoutError:
+        reason[0] = reason[0] or "Timeout"
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    finally:
+        CURRENT["proc"] = None
+    return info, reason[0]
+
+
+# ─────────────────────────── run flow ────────────────────────────
+def fmt_run(acc, info, reason, seconds, source):
+    joined = bool(info.get("joined"))
+    head = "✅ <b>JOIN HO GAYA</b>" if joined else "❌ <b>Join nahi hua</b>"
+    rows = [
+        head,
+        LINE,
+        "👤 <b>Account</b>   <code>%s</code>" % html.escape(acc["uid"]),
+        "🆔 <b>Game UID</b>  <code>%s</code>" % html.escape(acc.get("game_uid") or "-"),
+    ]
+    if info.get("nick"):
+        rows.append("🏷 <b>Nick</b>       %s" % html.escape(info["nick"]))
+    rows.append("🌍 <b>Region</b>    %s · level 2" % html.escape(acc.get("region", "IND")))
+    if info.get("room_code"):
+        rows.append("🎯 <b>Room</b>      <code>%s</code> · %s" % (
+            html.escape(info["room_code"]), html.escape(info.get("room_name") or "-")))
+    if info.get("match_id"):
+        rows.append("🔗 <b>Match</b>     <code>%s</code>" % info["match_id"])
+    rows.append("⏱ <b>Session</b>   %ss" % int(seconds))
+    rows.append("🎟 <b>Quota</b>     %s" % source)
+    if not joined and reason:
+        rows += [LINE, "⚠️ %s" % html.escape(reason)]
+    rows += [LINE, "<i>%s · %s</i>" % (CFG["branding"], CFG["contact"])]
+    return "\n".join(rows)
+
+
+async def handle_run(chat, uid, code, seconds):
+    async with JOBS:
+        kind = spend(uid)
+        if not kind:
+            await BOT.send(chat, (
+                "🚫 <b>Quota khatam</b>\n%s\n"
+                "Aaj ke free runs: <b>0</b> · Credits: <b>0</b>\n\n"
+                "Credits ke liye admin se raabta karein:\n%s"
+            ) % (LINE, CFG["contact"]), parse_mode="HTML")
+            return
+
+        if not gen_budget():
+            await BOT.send(chat, "🚫 Aaj ka global limit (%d accounts) poora ho gaya. Kal try karein."
+                           % int(CFG["daily_gen_cap"]))
+            return
+
+        msg = await BOT.send(chat, (
+            "🎮 <b>Run shuru</b>\n%s\n"
+            "🎯 Code: <code>%s</code>\n"
+            "⏱ Session: %ss\n\n"
+            "① Fresh account ban raha hai…"
+        ) % (LINE, html.escape(code), int(seconds)), parse_mode="HTML")
+        log("RUN chat=%s user=%s code=%s secs=%s quota=%s" % (chat, uid, code, seconds, kind))
+
+        acc = await generate_account("IND", "RX")
+        if not acc:
+            await BOT.send(chat, "⚠️ Account generate nahi hua (Garena ne jawab nahi diya). Dobara try karein.")
+            return
+        await gen_take()
+        log("GEN ok uid=%s game=%s" % (acc.get("uid"), acc.get("game_uid")))
+
         if msg:
-            await BOT.edit(chat_id, msg["message_id"], text, parse_mode="HTML")
+            await BOT.edit(chat, msg["message_id"], (
+                "🎮 <b>Run shuru</b>\n%s\n"
+                "🎯 Code: <code>%s</code>\n"
+                "⏱ Session: %ss\n\n"
+                "① ✅ Account ban gaya <code>%s</code>\n"
+                "② Match join ho raha hai…"
+            ) % (LINE, html.escape(code), int(seconds), html.escape(acc["uid"])),
+                parse_mode="HTML")
+
+        info, reason = await run_launcher(acc, code, seconds)
+        text = fmt_run(acc, info, reason, seconds,
+                       "admin (free)" if kind == "admin" else
+                       ("free run" if kind == "free" else "1 credit"))
+        if msg:
+            await BOT.edit(chat, msg["message_id"], text, parse_mode="HTML")
         else:
-            await BOT.send(chat_id, text, parse_mode="HTML")
+            await BOT.send(chat, text, parse_mode="HTML")
+        log("DONE chat=%s joined=%s" % (chat, bool(info.get("joined"))))
 
-        log("DONE chat=%s joined=%s reason=%s" % (chat_id, joined, reason))
 
-
-# ─────────────────────────── handlers ────────────────────────────
-HELP = (
-    "🎮 <b>FF Craftland Launcher</b>\n\n"
-    "Bas <b>map code</b> bhej dein — baqi bot khud karega.\n\n"
-    "<b>Commands</b>\n"
-    "/run <code> [secs] [acc#] — custom run\n"
-    "/accounts — saved accounts\n"
-    "/add <uid> <password> — account add\n"
-    "/del <uid> — account remove\n"
-    "/time <secs> — default session\n"
-    "/stop — current run band\n"
-    "/help — ye message\n\n"
-    "<b>Code format</b>\n"
-    "<code>Q07D64</code> · 36-char craftland ID · <code>#FREEFIRE123</code>\n\n"
-    "<i>%s · %s</i>"
-) % (CFG["branding"], CFG["contact"])
+# ─────────────────────────── UI text ────────────────────────────
+def help_text(uid):
+    free_left, credits = quota(uid)
+    if is_admin(uid):
+        quota_line = "♾ <b>Unlimited</b> (admin)"
+    else:
+        quota_line = "🎁 Free aaj: <b>%d</b>   💎 Credits: <b>%d</b>" % (free_left, credits)
+    return (
+        "🎮 <b>FF CRAFTLAND LAUNCHER</b>\n"
+        "%s\n"
+        "<i>Bas map code bhejein — account, login, join sab bot karega.</i>\n\n"
+        "📊 <b>Aapka quota</b>\n%s\n\n"
+        "⚡ <b>Kaise use karein</b>\n"
+        "1️⃣ Map/room code copy karein\n"
+        "2️⃣ Yahan bhej dein\n"
+        "3️⃣ Bot naya account bana kar join karega\n\n"
+        "🧾 <b>Commands</b>\n"
+        "┣ /run CODE 300 — custom session\n"
+        "┣ /credits — quota dekhein\n"
+        "┣ /time 120 — default session\n"
+        "┣ /stop — run band\n"
+        "┗ /help — ye menu\n\n"
+        "🔑 <b>Code format</b>\n"
+        "<code>Q07D64</code> · 36-char craftland ID · <code>FREEFIRE123</code>\n\n"
+        "%s\n"
+        "<i>%s · %s</i>"
+    ) % (LINE, quota_line, LINE, CFG["branding"], CFG["contact"])
 
 
 def allowed(user_id):
@@ -284,62 +407,58 @@ def allowed(user_id):
     return (not admins) or (user_id in admins)
 
 
+# ─────────────────────────── handlers ────────────────────────────
 async def handle(update):
-    msg = update.get("message") or update.get("edited_message") or {}
+    msg = update.get("message") or {}
     text = (msg.get("text") or "").strip()
     chat = (msg.get("chat") or {}).get("id")
-    user = (msg.get("from") or {}).get("id")
-    if not text or not chat:
+    uid = (msg.get("from") or {}).get("id")
+    if not text or not chat or not uid:
         return
-    if not allowed(user):
-        await BOT.send(chat, "⛔ Ye bot private hai.")
+    if not allowed(uid):
+        await BOT.send(chat, "⛔ Ye bot private hai. Admin se raabta karein:\n%s" % CFG["contact"])
         return
 
     low = text.lower()
 
-    if low.startswith("/start") or low.startswith("/help"):
-        await BOT.send(chat, HELP, parse_mode="HTML")
+    if low.startswith("/start") or low.startswith("/help") or low.startswith("/menu"):
+        await BOT.send(chat, help_text(uid), parse_mode="HTML")
         return
 
-    if low.startswith("/accounts"):
-        if not ACCOUNTS:
-            await BOT.send(chat, "Koi account nahi. <code>/add uid password</code>",
-                           parse_mode="HTML")
+    if low.startswith("/credits") or low.startswith("/balance"):
+        free_left, credits = quota(uid)
+        await BOT.send(chat, (
+            "📊 <b>Aapka quota</b>\n%s\n"
+            "🎁 Free runs (aaj): <b>%d</b>/%d\n"
+            "💎 Credits: <b>%d</b>\n"
+            "%s\n<i>1 run = 1 credit (free ke baad)</i>"
+        ) % (LINE, free_left, int(CFG["free_daily"]), credits, LINE), parse_mode="HTML")
+        return
+
+    if low.startswith("/credit"):
+        parts = text.split()
+        if not is_admin(uid):
+            await BOT.send(chat, "⛔ Sirf admin.")
             return
-        rows = ["👤 <b>Accounts</b>"]
-        for i, a in enumerate(ACCOUNTS, 1):
-            rows.append("%d. <code>%s</code> · %s · %s" % (
-                i, a["uid"], html.escape(a.get("nick") or "-"),
-                html.escape(mask(a["password"]))))
-        await BOT.send(chat, "\n".join(rows), parse_mode="HTML")
+        if len(parts) < 3 or not parts[1].lstrip("-").isdigit() or not parts[2].lstrip("-").isdigit():
+            await BOT.send(chat, "Use: <code>/credit 123456789 5</code>", parse_mode="HTML")
+            return
+        target, amount = parts[1], int(parts[2])
+        rec = user_rec(target)
+        rec["credits"] = max(0, int(rec.get("credits", 0)) + amount)
+        save_json(USERS_PATH, USERS)
+        await BOT.send(chat, "✅ <code>%s</code> ko <b>%d</b> credits. Balance: <b>%d</b>" % (
+            target, amount, rec["credits"]), parse_mode="HTML")
         return
 
     if low.startswith("/add"):
-        parts = text.split()
-        if len(parts) < 3:
-            await BOT.send(chat, "Use: <code>/add 8570740156 PASSWORD</code>",
-                           parse_mode="HTML")
-            return
-        uid, pw = parts[1], parts[2]
-        if any(a["uid"] == uid for a in ACCOUNTS):
-            await BOT.send(chat, "Ye UID pehle se added hai.")
-            return
-        ACCOUNTS.append({"uid": uid, "password": pw, "nick": "", "region": "IND"})
-        save_json(ACCOUNTS_PATH, ACCOUNTS)
-        await BOT.send(chat, "✅ Account add ho gaya: <code>%s</code>" % uid,
+        await BOT.send(chat, "ℹ️ Ab accounts save nahi hote — har run par <b>naya account</b> banta hai.",
                        parse_mode="HTML")
         return
 
-    if low.startswith("/del"):
-        parts = text.split()
-        if len(parts) < 2:
-            await BOT.send(chat, "Use: <code>/del UID</code>", parse_mode="HTML")
-            return
-        uid = parts[1]
-        before = len(ACCOUNTS)
-        ACCOUNTS[:] = [a for a in ACCOUNTS if a["uid"] != uid]
-        save_json(ACCOUNTS_PATH, ACCOUNTS)
-        await BOT.send(chat, "🗑 Removed." if len(ACCOUNTS) < before else "UID nahi mila.")
+    if low.startswith("/del") or low.startswith("/accounts"):
+        await BOT.send(chat, "ℹ️ Koi saved account nahi hai. Har user ko fresh account milta hai.",
+                       parse_mode="HTML")
         return
 
     if low.startswith("/time"):
@@ -362,12 +481,25 @@ async def handle(update):
             await BOT.send(chat, "Koi run chal nahi raha.")
         return
 
-    # /run or bare code
+    if low.startswith("/stats"):
+        if not is_admin(uid):
+            await BOT.send(chat, "⛔ Sirf admin.")
+            return
+        await BOT.send(chat, (
+            "📈 <b>Stats</b>\n%s\n"
+            "👥 Users: <b>%d</b>\n"
+            "🏭 Accounts aaj: <b>%d</b>/%d\n"
+            "⚙️ Default session: <b>%ss</b>"
+        ) % (LINE, len(USERS), gen_used(), int(CFG["daily_gen_cap"]),
+             STATE.get("default_seconds", CFG["default_seconds"])), parse_mode="HTML")
+        return
+
+    # ── map code / /run ──
     parts = text.split()
     if low.startswith("/run"):
         parts = parts[1:]
         if not parts:
-            await BOT.send(chat, "Use: <code>/run Q07D64 60 1</code>", parse_mode="HTML")
+            await BOT.send(chat, "Use: <code>/run Q07D64 90</code>", parse_mode="HTML")
             return
     code = parts[0].lstrip("#")
     if not CODE_RE.match(code):
@@ -376,27 +508,43 @@ async def handle(update):
         return
 
     seconds = STATE.get("default_seconds", CFG["default_seconds"])
-    acc_index = None
-    for p in parts[1:]:
-        if p.isdigit():
-            if int(p) <= int(CFG["max_seconds"]) and acc_index is None and int(p) > 20:
-                seconds = min(int(p), int(CFG["max_seconds"]))
-            else:
-                acc_index = int(p)
+    if len(parts) > 1 and parts[1].isdigit():
+        seconds = max(20, min(int(parts[1]), int(CFG["max_seconds"])))
 
-    account = pick_account(acc_index)
-    if not account:
-        await BOT.send(chat, "⚠️ Koi account saved nahi. <code>/add uid password</code>",
-                       parse_mode="HTML")
+    now = time.time()
+    if now - COOLDOWN.get(uid, 0) < 15 and not is_admin(uid):
+        await BOT.send(chat, "⏳ Thoda intezar karein (15s).")
         return
+    COOLDOWN[uid] = now
+
     if JOBS.locked():
-        await BOT.send(chat, "⏳ Ek run pehle se chal raha hai — thoda intezar karein.")
+        await BOT.send(chat, "⏳ Ek run pehle se chal raha hai. Thodi der me try karein.")
         return
 
-    asyncio.create_task(run_launcher(chat, code, seconds, account))
+    asyncio.create_task(handle_run(chat, uid, code, seconds))
 
 
-# ─────────────────────────── polling ────────────────────────────
+# ─────────────────────────── health + polling ────────────────────────────
+async def health_server(port):
+    from aiohttp import web
+
+    async def health(_req):
+        return web.json_response({
+            "ok": True,
+            "users": len(USERS),
+            "gen_today": gen_used(),
+            "running": bool(CURRENT.get("proc")),
+        })
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    log("health server on :%s" % port)
+
+
 async def poll():
     offset = 0
     while True:
@@ -414,51 +562,23 @@ async def poll():
             await asyncio.sleep(2)
 
 
-async def health_server(port):
-    from aiohttp import web
-
-    async def health(_req):
-        return web.json_response({
-            "ok": True,
-            "accounts": len(ACCOUNTS),
-            "default_seconds": STATE.get("default_seconds", CFG["default_seconds"]),
-            "running": bool(CURRENT.get("proc")),
-        })
-
-    app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    log("health server on :%s" % port)
-    return runner
-
-
 async def main():
-    token = (CFG.get("token") or "").strip()
-    if not token:
-        print("config.json me 'token' daalein (BotFather se).")
-        return 1
     global BOT
-    BOT = Tg(token)
+    if not CFG["token"]:
+        print("Token missing (TELEGRAM_TOKEN env or config.json).")
+        return 1
+    BOT = Tg(CFG["token"])
     await BOT.start()
     me = await BOT.call("getMe")
     log("bot online: @%s" % ((me or {}).get("username")))
-    log("accounts: %d | default: %ss | admins: %s" % (
-        len(ACCOUNTS), STATE.get("default_seconds", CFG["default_seconds"]),
-        CFG.get("admin_ids") or "everyone"))
-    if ACCOUNTS_SEEDED:
-        log("accounts seeded from env: %d" % len(ACCOUNTS))
-
+    log("admins: %s | free/day: %s | gen cap: %s" % (
+        CFG.get("admin_ids") or "everyone", CFG["free_daily"], CFG["daily_gen_cap"]))
     port = os.environ.get("PORT")
     if port:
         try:
             await health_server(int(port))
         except Exception as e:
-            log("health server error: %s" % e)
-
+            log("health error: %s" % e)
     try:
         await poll()
     finally:
@@ -467,7 +587,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    BOT = None
     try:
         sys.exit(asyncio.run(main()))
     except KeyboardInterrupt:

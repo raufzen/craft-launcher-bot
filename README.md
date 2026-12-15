@@ -1,60 +1,63 @@
 # FF Craftland Launcher Bot
 
-Telegram bot: user sends only a **map code**, the bot logs in with a saved
-account, sends MATCH-START and joins the room.
+Telegram bot: user sends a **map code**, the bot generates a **fresh guest
+account** for that request (nothing is stored), logs in, sends MATCH-START and
+joins the room.
+
+- Bot: `@Rxepshatxx_bot`
+- Service: `https://craft-launcher-bot.onrender.com` (`/health`)
+
+## Flow
 
 ```
-CRAFT_LAUNCHER_BOT/
-├── tg_bot.py          # Telegram bot (long polling, aiohttp only)
-├── config.json        # token, admins, defaults
-├── accounts.json      # saved uid/password
-├── state.json         # created at runtime
-└── launcher/          # original tool + CLI wrapper
-    ├── main.py        # single match (uid → match-start → UDP join)
-    ├── NG.py          # bulk launcher
-    ├── protocol.py
-    ├── constants.py
-    └── run_match.py   # CLI wrapper used by the bot (+ OAuth DNS pin)
+user → map code
+  → quota check (free runs/day, then credits)
+  → gen/gen_cli.py  (new guest account, level 2)
+  → launcher/run_match.py (login → MATCH-START → UDP join)
+  → result message
 ```
 
-## Setup
-
-1. Put the bot token in `config.json`:
-   ```json
-   "token": "123456:ABC..."
-   ```
-2. Add your Telegram ID to `admin_ids` (already set to `8964474291`).
-   Empty list = anybody can use it.
-3. Start:
-   ```bash
-   cd /data/user/0/ai.antigem/files/home/CRAFT_LAUNCHER_BOT
-   python3 -u tg_bot.py
-   ```
-
-## Bot usage
-
-| Action | How |
-|---|---|
-| Run a room | just send the code: `Q07D64` |
-| Custom | `/run Q07D64 300 2` (code, seconds, account #) |
-| Accounts | `/accounts` · `/add 8570740156 PASS` · `/del 8570740156` |
-| Default session | `/time 120` |
-| Stop | `/stop` |
-
-## What the bot reports
+## Files
 
 ```
-✅ JOINED            → cmd=176 aaya, account room me hai
-❌ Join nahi hua     → wajah ke saath:
-   · no UDP server           → room band / code invalid
-   · HELLO echo not received → server ne jawab nahi diya
-   · cmd=176 never arrived   → handshake adhoora (protocol outdated)
+tg_bot.py              Telegram bot (long polling, credits/quota, health)
+gen/guest_gen.py       guest account generator (from Guest_gen.zip)
+gen/gen_cli.py         one-shot generator → single JSON line
+launcher/main.py       single match launcher
+launcher/NG.py         bulk launcher (not wired)
+launcher/protocol.py   FF protocol
+launcher/run_match.py  CLI wrapper + OAuth IP probe/retry
 ```
+
+## Env
+
+| Var | Default | Meaning |
+|---|---|---|
+| `TELEGRAM_TOKEN` | — | bot token |
+| `ADMIN_IDS` | — | comma separated; admins are unlimited |
+| `FREE_DAILY` | 3 | free runs per user per day |
+| `MAX_SECONDS` | 900 | max session length |
+| `DAILY_GEN_CAP` | 60 | global account generation cap/day |
+
+## Commands
+
+| Command | Who | What |
+|---|---|---|
+| `<code>` | all | run with a fresh account |
+| `/run CODE 300` | all | custom session |
+| `/credits` | all | free left + credits |
+| `/time 120` | all | default session |
+| `/stop` | all | kill current run |
+| `/credit <uid> <n>` | admin | add credits |
+| `/stats` | admin | usage |
+| `/help` | all | menu |
 
 ## Notes
 
-- Only one run at a time (launcher sessions are long).
-- The OAuth host `100067.connect.garena.com` resolves to an unreachable IP on
-  some networks; `run_match.py` probes the known IPs with a real TLS+HTTP
-  request and pins the first one that answers.
-- `NG.py` (bulk, up to 600 matches) is **not** wired into the bot.
+- Accounts are **never saved**: one fresh account per run.
+- Quota: free runs per day, then 1 credit per run (admin can credit).
+- State (`users.json`, `state.json`) lives on the container disk, so it resets
+  on deploy/restart (Render free has no persistent disk).
+- `run_match.py` probes the OAuth host IPs with a real request and retries once
+  on a different IP; the current servers answer `cmd=176` with an empty body,
+  which is treated as a successful join.
