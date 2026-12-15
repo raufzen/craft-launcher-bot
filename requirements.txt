@@ -1,0 +1,4 @@
+aiohttp>=3.9
+requests>=2.31
+urllib3>=2.0
+pycryptodome>=3.20
