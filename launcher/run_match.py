@@ -16,6 +16,7 @@ import json
 import socket
 import ssl
 import sys
+import time
 import urllib.request
 
 OAUTH_HOST = "100067.connect.garena.com"
@@ -134,13 +135,15 @@ def main():
         return 3
 
     _install_pin()
-    for attempt, ip in enumerate(ips[:2], 1):
+    for ip in ips[:2]:
         PIN_IP["value"] = ip
-        print("PIN %s -> %s (attempt %d)" % (OAUTH_HOST, ip, attempt), flush=True)
-        result = _run_once(uid, pwd, code, secs)
-        if result != "login_failed":
-            return 0 if result == "ok" else 1
-        print("RETRY login failed on %s" % ip, flush=True)
+        for attempt in (1, 2):
+            print("PIN %s -> %s (attempt %d)" % (OAUTH_HOST, ip, attempt), flush=True)
+            result = _run_once(uid, pwd, code, secs)
+            if result != "login_failed":
+                return 0 if result == "ok" else 1
+            print("RETRY login failed on %s" % ip, flush=True)
+            time.sleep(5)
 
     print("FATAL login failed on all IPs", flush=True)
     return 1

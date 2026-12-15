@@ -296,6 +296,10 @@ async def run_launcher(acc, code, seconds):
 
 
 # ─────────────────────────── run flow ────────────────────────────
+def _login_issue(reason):
+    return bool(reason) and ("Login fail" in reason or "reachable" in reason)
+
+
 def fmt_run(acc, info, reason, seconds, source):
     joined = bool(info.get("joined"))
     head = "✅ <b>JOIN HO GAYA</b>" if joined else "❌ <b>Join nahi hua</b>"
@@ -345,24 +349,39 @@ async def handle_run(chat, uid, code, seconds):
         ) % (LINE, html.escape(code), int(seconds)), parse_mode="HTML")
         log("RUN chat=%s user=%s code=%s secs=%s quota=%s" % (chat, uid, code, seconds, kind))
 
-        acc = await generate_account("IND", "RX")
+        acc, info, reason = None, {}, None
+        for attempt in (1, 2):
+            acc = await generate_account("IND", "RX")
+            if not acc:
+                log("GEN failed attempt=%d" % attempt)
+                if attempt == 1:
+                    continue
+                break
+            await gen_take()
+            log("GEN ok uid=%s game=%s" % (acc.get("uid"), acc.get("game_uid")))
+            # give Garena a moment to release the session the generator used
+            await asyncio.sleep(4 if attempt == 1 else 1)
+
+            if msg:
+                await BOT.edit(chat, msg["message_id"], (
+                    "🎮 <b>Run shuru</b>\n%s\n"
+                    "🎯 Code: <code>%s</code>\n"
+                    "⏱ Session: %ss\n\n"
+                    "① ✅ Account ban gaya <code>%s</code>\n"
+                    "② Match join ho raha hai…%s"
+                ) % (LINE, html.escape(code), int(seconds), html.escape(acc["uid"]),
+                     "" if attempt == 1 else "\n🔁 Dusra account try ho raha hai"),
+                    parse_mode="HTML")
+
+            info, reason = await run_launcher(acc, code, seconds)
+            if info.get("joined") or attempt == 2 or not _login_issue(reason):
+                break
+            log("RETRY with a new account after login issue")
+
         if not acc:
             await BOT.send(chat, "⚠️ Account generate nahi hua (Garena ne jawab nahi diya). Dobara try karein.")
             return
-        await gen_take()
-        log("GEN ok uid=%s game=%s" % (acc.get("uid"), acc.get("game_uid")))
 
-        if msg:
-            await BOT.edit(chat, msg["message_id"], (
-                "🎮 <b>Run shuru</b>\n%s\n"
-                "🎯 Code: <code>%s</code>\n"
-                "⏱ Session: %ss\n\n"
-                "① ✅ Account ban gaya <code>%s</code>\n"
-                "② Match join ho raha hai…"
-            ) % (LINE, html.escape(code), int(seconds), html.escape(acc["uid"])),
-                parse_mode="HTML")
-
-        info, reason = await run_launcher(acc, code, seconds)
         text = fmt_run(acc, info, reason, seconds,
                        "admin (free)" if kind == "admin" else
                        ("free run" if kind == "free" else "1 credit"))
