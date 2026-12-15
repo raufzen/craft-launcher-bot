@@ -18,9 +18,12 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 
 import aiohttp
+
+import store
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 LAUNCHER = os.path.join(BASE, "launcher")
@@ -84,8 +87,49 @@ USERS = load_json(USERS_PATH, {})
 STATE = load_json(STATE_PATH, {"gen_day": "", "gen_count": 0, "pool_index": 0,
                                "default_seconds": CFG["default_seconds"]})
 
+DIRTY = {"state": False, "pool": False}
+
+
+def _pull_remote_state():
+    """Restore credits / used-account index after a deploy (Render has no disk)."""
+    if not store.enabled():
+        return
+    data, _ = store.get("state.json")
+    if not isinstance(data, dict):
+        return
+    rstate = data.get("state") or {}
+    rusers = data.get("users") or {}
+    if rstate:
+        STATE.update(rstate)
+    if rusers:
+        USERS.clear()
+        USERS.update(rusers)
+    log("remote state loaded: pool_index=%s users=%s" % (
+        STATE.get("pool_index"), len(USERS)))
+
+
+def _merge_accounts(current, incoming):
+    known = {str(a.get("uid")) for a in current}
+    added = 0
+    for acc in incoming or []:
+        if not isinstance(acc, dict):
+            continue
+        uid = str(acc.get("uid") or "").strip()
+        if not uid or uid in known:
+            continue
+        acc["uid"] = uid
+        acc.setdefault("region", "IND")
+        current.append(acc)
+        known.add(uid)
+        added += 1
+    return added
+
 
 def _load_pool():
+    if store.enabled():
+        remote, _ = store.get("pool.json")
+        if isinstance(remote, list) and remote:
+            return remote
     pool = load_json(POOL_PATH, [])
     if pool:
         return pool
@@ -112,7 +156,47 @@ def _load_pool():
     return []
 
 
+_pull_remote_state()
 POOL = _load_pool()
+
+
+def _push_state():
+    ok = store.put("state.json", {"state": STATE, "users": USERS, "ts": int(time.time())},
+                   message="state sync")
+    if not ok:
+        log("state push failed")
+    return ok
+
+
+def _push_pool():
+    ok = store.put("pool.json", POOL, message="pool sync (%d accounts)" % len(POOL))
+    if not ok:
+        log("pool push failed")
+    return ok
+
+
+def _sync_worker():
+    """Debounced writes + periodic pull of freshly added accounts."""
+    last_pull = 0
+    while True:
+        time.sleep(8)
+        try:
+            if not store.enabled():
+                continue
+            if DIRTY["state"] and _push_state():
+                DIRTY["state"] = False
+            if DIRTY["pool"] and _push_pool():
+                DIRTY["pool"] = False
+            if time.time() - last_pull > 240:
+                last_pull = time.time()
+                remote, _ = store.get("pool.json")
+                if isinstance(remote, list):
+                    added = _merge_accounts(POOL, remote)
+                    if added:
+                        log("pool refresh: +%d (total %d)" % (added, len(POOL)))
+        except Exception as e:
+            log("sync error: %s" % type(e).__name__)
+
 
 
 def pool_left():
@@ -126,6 +210,7 @@ def pool_take():
     acc = POOL[idx]
     STATE["pool_index"] = idx + 1
     save_json(STATE_PATH, STATE)
+    DIRTY["state"] = True
     return dict(acc)
 
 
@@ -160,10 +245,12 @@ def spend(uid):
     if rec["free_used"] < int(CFG["free_daily"]):
         rec["free_used"] += 1
         save_json(USERS_PATH, USERS)
+        DIRTY["state"] = True
         return "free"
     if rec.get("credits", 0) >= 1:
         rec["credits"] -= 1
         save_json(USERS_PATH, USERS)
+        DIRTY["state"] = True
         return "credit"
     return None
 
@@ -185,6 +272,7 @@ async def gen_take():
     STATE["gen_count"] = gen_used() + 1
     STATE["gen_day"] = _today()
     save_json(STATE_PATH, STATE)
+    DIRTY["state"] = True
 
 
 # ─────────────────────────── telegram ────────────────────────────
@@ -523,12 +611,47 @@ async def handle(update):
         rec = user_rec(target)
         rec["credits"] = max(0, int(rec.get("credits", 0)) + amount)
         save_json(USERS_PATH, USERS)
+        DIRTY["state"] = True
         await BOT.send(chat, "✅ <code>%s</code> ko <b>%d</b> credits. Balance: <b>%d</b>" % (
             target, amount, rec["credits"]), parse_mode="HTML")
         return
 
+    if low.startswith("/addacc"):
+        if not is_admin(uid):
+            await BOT.send(chat, "⛔ Sirf admin.")
+            return
+        raw = text[len("/addacc"):].strip()
+        lines = [x.strip() for x in re.split(r"[\n;]+", raw) if x.strip()]
+        known = {str(a.get("uid")) for a in POOL}
+        added = skipped = 0
+        for line in lines:
+            parts = re.split(r"[\s,:|]+", line)
+            if len(parts) < 2 or not parts[0].isdigit():
+                skipped += 1
+                continue
+            acc_uid, pw = parts[0], parts[1]
+            if acc_uid in known or len(pw) < 6:
+                skipped += 1
+                continue
+            POOL.append({"uid": acc_uid, "password": pw, "region": "IND"})
+            known.add(acc_uid)
+            added += 1
+        if added:
+            save_json(POOL_PATH, POOL)
+            DIRTY["pool"] = True
+            await BOT.send(chat, (
+                "✅ <b>%d</b> account pool me add ho gaye.\n"
+                "📦 Pool: <b>%d</b> total · <b>%d</b> baqi"
+            ) % (added, len(POOL), pool_left()), parse_mode="HTML")
+        else:
+            await BOT.send(chat, (
+                "❓ Koi valid account nahi mila (skip: %d).\n"
+                "Format (har line): <code>UID PASSWORD</code>"
+            ) % skipped, parse_mode="HTML")
+        return
+
     if low.startswith("/add"):
-        await BOT.send(chat, "ℹ️ Ab accounts save nahi hote — har run par <b>naya account</b> banta hai.",
+        await BOT.send(chat, "ℹ️ Har run par fresh (naya) account use hota hai. Admin <code>/addacc UID PASS</code> se pool bhar sakta hai.",
                        parse_mode="HTML")
         return
 
@@ -545,6 +668,7 @@ async def handle(update):
         secs = max(10, min(int(parts[1]), int(CFG["max_seconds"])))
         STATE["default_seconds"] = secs
         save_json(STATE_PATH, STATE)
+        DIRTY["state"] = True
         await BOT.send(chat, "⏱ Default session: <b>%ss</b>" % secs, parse_mode="HTML")
         return
 
@@ -614,6 +738,7 @@ async def health_server(port):
             "pool_total": len(POOL),
             "gen_today": gen_used(),
             "running": bool(CURRENT.get("proc")),
+            "store": store.enabled(),
         })
 
     app = web.Application()
@@ -649,6 +774,9 @@ async def main():
         return 1
     BOT = Tg(CFG["token"])
     await BOT.start()
+    if store.enabled():
+        threading.Thread(target=_sync_worker, daemon=True).start()
+        log("data store: %s (%s)" % (store.REPO, "on" if store.enabled() else "off"))
     me = await BOT.call("getMe")
     log("bot online: @%s" % ((me or {}).get("username")))
     log("admins: %s | free/day: %s | gen cap: %s | pool: %d/%d" % (
