@@ -38,6 +38,9 @@ launcher/run_match.py  CLI wrapper + OAuth IP probe/retry
 | `FREE_DAILY` | 3 | free runs per user per day |
 | `MAX_SECONDS` | 900 | max session length |
 | `DAILY_GEN_CAP` | 60 | global account generation cap/day |
+| `DATA_REPO` | — | `owner/repo` GitHub data store (pool + state) |
+| `GITHUB_TOKEN` | — | token with contents write access to `DATA_REPO` |
+| `DATA_BRANCH` | `main` | branch inside the data store |
 
 ## Commands
 
@@ -49,19 +52,26 @@ launcher/run_match.py  CLI wrapper + OAuth IP probe/retry
 | `/time 120` | all | default session |
 | `/stop` | all | kill current run |
 | `/credit <uid> <n>` | admin | add credits |
+| `/addacc UID PASS` | admin | import accounts (one per line, bulk paste) |
 | `/stats` | admin | usage |
 | `/help` | all | menu |
 
 ## Notes
 
 - Accounts are **never saved per user**: each run takes the next unused account
-  from the pool (`pool_accounts.json` locally / `ACCOUNT_POOL[_N]` env on Render).
-- The pool is refilled with `gen/batch.py <target>`.
+  from the pool (`pool_accounts.json` locally / `ACCOUNT_POOL[_N]` env on Render,
+  overridden by `pool.json` in the data repo).
+- The pool is refilled with `gen/refill.py <target>` (slow, polite rate) or
+  `gen/batch.py`; both push to the data repo so the bot picks new accounts up
+  within ~4 minutes without a redeploy.
+- Garena limits guest registration to roughly 4 accounts per IP, then answers
+  `429 error_too_many_requests` — that is why large batches fail.
 - On Render's datacenter IP the generator is usually blocked, which is why the
   bot prefers the pre-loaded pool.
 - Quota: free runs per day, then 1 credit per run (admin can credit).
-- State (`users.json`, `state.json`) lives on the container disk, so it resets
-  on deploy/restart (Render free has no persistent disk).
+- State (`users.json`, `state.json`) is mirrored to `DATA_REPO` (`state.json`)
+  because Render free has no persistent disk; the used-account index therefore
+  survives deploys/restarts.
 - `run_match.py` probes the OAuth host IPs with a real request and retries once
   on a different IP; the current servers answer `cmd=176` with an empty body,
   which is treated as a successful join.
