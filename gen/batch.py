@@ -67,7 +67,11 @@ def main():
     fails = 0
     t0 = time.monotonic()
 
+    delay = float(os.environ.get("GEN_DELAY", "0"))
+
     def task(_i):
+        if delay:
+            time.sleep(delay)
         for attempt in range(4):
             try:
                 r = G.create_one_fast(region=region, custom_prefix="RX",
