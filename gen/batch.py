@@ -50,6 +50,17 @@ def main():
         return 0
 
     vc = G._check_version(region)
+
+    if os.environ.get("GEN_PROXY") == "1":
+        try:
+            G._start_proxy_harvester()
+            t = time.time()
+            while time.time() - t < 180 and len(G._FAST_PROXIES) < 40:
+                time.sleep(5)
+            print("PROXIES fast=%d elite=%d" % (
+                len(G._FAST_PROXIES), len(G._ELITE_PROXIES)), flush=True)
+        except Exception as e:
+            print("PROXY-ERR %s: %s" % (type(e).__name__, e), flush=True)
     need = target - have
     workers = int(os.environ.get("GEN_WORKERS", "2"))
     done = 0
