@@ -53,7 +53,7 @@ DEFAULTS = {
 LINE = "━━━━━━━━━━━━━━━━━━━━"
 
 FF_VER_URL = (
-    "https://version.ggwhitehawk.com/live/ver.php?version=1.134.21&lang=hi"
+    "https://version.ggwhitehawk.com/live/ver.php?version=1.135.1&lang=hi"
     "&device=android&channel=android&appstore=googleplay&region=IND"
     "&whitelist_version=1.3.0&whitelist_sp_version=1.0.0"
 )
