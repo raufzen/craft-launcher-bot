@@ -52,6 +52,13 @@ DEFAULTS = {
 
 LINE = "━━━━━━━━━━━━━━━━━━━━"
 
+FF_VER_URL = (
+    "https://version.ggwhitehawk.com/live/ver.php?version=1.134.21&lang=hi"
+    "&device=android&channel=android&appstore=googleplay&region=IND"
+    "&whitelist_version=1.3.0&whitelist_sp_version=1.0.0"
+)
+
+
 
 def log(msg):
     print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
@@ -696,6 +703,26 @@ async def handle(update):
              STATE.get("default_seconds", CFG["default_seconds"])), parse_mode="HTML")
         return
 
+    if low.startswith("/ffver"):
+        if not is_admin(uid):
+            await BOT.send(chat, "⛔ Sirf admin.")
+            return
+        try:
+            d = await ff_version_info()
+            await BOT.send(chat, (
+                "🧩 <b>Free Fire version</b>\n%s\n"
+                "Release: <b>%s</b>\n"
+                "Client: <code>%s</code>\n"
+                "Login: <code>%s</code>\n"
+                "Aakhri check: <b>%s</b>"
+            ) % (LINE, d.get("latest_release_version") or "-",
+                 d.get("remote_version") or "-",
+                 d.get("server_url") or "-",
+                 STATE.get("ff_release") or "abhi set nahi"), parse_mode="HTML")
+        except Exception as e:
+            await BOT.send(chat, "❌ Version check fail: %s" % type(e).__name__)
+        return
+
     # ── map code / /run ──
     parts = text.split()
     if low.startswith("/run"):
@@ -726,6 +753,43 @@ async def handle(update):
     asyncio.create_task(handle_run(chat, uid, code, seconds))
 
 
+# ─────────────────────────── FF version watch ────────────────────────────
+async def ff_version_info():
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as s:
+        async with s.get(FF_VER_URL, ssl=False) as r:
+            return await r.json(content_type=None)
+
+
+async def version_watch():
+    while True:
+        try:
+            d = await ff_version_info()
+            rel = str(d.get("latest_release_version") or "").strip()
+            cv = str(d.get("remote_version") or "").strip()
+            old = str(STATE.get("ff_release") or "").strip()
+            if rel and rel != old:
+                if old:
+                    msg = (
+                        "🚨 <b>Free Fire update detected</b>\n%s\n"
+                        "Release: <b>%s</b>  (pehle <b>%s</b>)\n"
+                        "Client: <code>%s</code>\n\n"
+                        "Bot/protocol version update karna hoga."
+                    ) % (LINE, rel, old, cv or "-")
+                    for admin in CFG.get("admin_ids") or []:
+                        try:
+                            await BOT.send(admin, msg, parse_mode="HTML")
+                        except Exception as e:
+                            log("verwatch notify %s: %s" % (admin, type(e).__name__))
+                STATE["ff_release"] = rel
+                STATE["ff_client"] = cv
+                save_json(STATE_PATH, STATE)
+                DIRTY["state"] = True
+                log("FF release %s -> %s (client %s)" % (old or "?", rel, cv))
+        except Exception as e:
+            log("verwatch error: %s" % type(e).__name__)
+        await asyncio.sleep(600)
+
+
 # ─────────────────────────── health + polling ────────────────────────────
 async def health_server(port):
     from aiohttp import web
@@ -739,6 +803,8 @@ async def health_server(port):
             "gen_today": gen_used(),
             "running": bool(CURRENT.get("proc")),
             "store": store.enabled(),
+            "ff_release": STATE.get("ff_release") or "",
+            "ff_client": STATE.get("ff_client") or "",
         })
 
     app = web.Application()
@@ -777,6 +843,7 @@ async def main():
     if store.enabled():
         threading.Thread(target=_sync_worker, daemon=True).start()
         log("data store: %s (%s)" % (store.REPO, "on" if store.enabled() else "off"))
+    asyncio.create_task(version_watch())
     me = await BOT.call("getMe")
     log("bot online: @%s" % ((me or {}).get("username")))
     log("admins: %s | free/day: %s | gen cap: %s | pool: %d/%d" % (
