@@ -262,6 +262,20 @@ def spend(uid):
     return None
 
 
+def refund(uid, kind):
+    """Give a run back when the failure is on Garena's side, not the user's."""
+    if not kind or kind == "admin":
+        return False
+    rec = user_rec(uid)
+    if kind == "free":
+        rec["free_used"] = max(0, int(rec.get("free_used", 0)) - 1)
+    else:
+        rec["credits"] = int(rec.get("credits", 0)) + 1
+    save_json(USERS_PATH, USERS)
+    DIRTY["state"] = True
+    return True
+
+
 def gen_budget():
     if STATE.get("gen_day") != _today():
         STATE["gen_day"] = _today()
@@ -400,13 +414,17 @@ async def run_launcher(acc, code, seconds):
         if m:
             info["match_id"] = m.group(1)
         if "no UDP server" in line:
-            reason[0] = "Room ne reply nahi diya — code band/invalid hai"
+            if not (reason[0] and "protection" in reason[0].lower()):
+                reason[0] = "Room ne reply nahi diya — code band/invalid hai"
         elif "HELLO echo] not received" in line:
             reason[0] = "UDP HELLO ka jawab nahi aaya — dobara try karein"
         elif "cmd=176 NOT received" in line or "cmd=176 never arrived" in line:
             reason[0] = "Join confirm nahi aaya"
         elif "login failed" in line:
-            reason[0] = "Login fail — account/network"
+            if "protection" in line.lower():
+                reason[0] = "Garena OB56 protection ne login block kar diya — bot update ka intezar karein"
+            else:
+                reason[0] = "Login fail — account/network"
         elif line.startswith("FATAL"):
             reason[0] = line[6:].strip()[:180]
         elif "PIN " in line and "FAILED" in line:
@@ -440,7 +458,7 @@ def _login_issue(reason):
     return bool(reason) and ("Login fail" in reason or "reachable" in reason)
 
 
-def fmt_run(acc, info, reason, seconds, source):
+def fmt_run(acc, info, reason, seconds, source, refunded=False):
     joined = bool(info.get("joined"))
     head = "✅ <b>JOIN HO GAYA</b>" if joined else "❌ <b>Join nahi hua</b>"
     rows = [
@@ -459,6 +477,8 @@ def fmt_run(acc, info, reason, seconds, source):
         rows.append("🔗 <b>Match</b>     <code>%s</code>" % info["match_id"])
     rows.append("⏱ <b>Session</b>   %ss" % int(seconds))
     rows.append("🎟 <b>Quota</b>     %s" % source)
+    if refunded:
+        rows.append("↩️ Quota refund ho gaya (Garena issue)")
     if not joined and reason:
         rows += [LINE, "⚠️ %s" % html.escape(reason)]
     rows += [LINE, "<i>%s · %s</i>" % (CFG["branding"], CFG["contact"])]
@@ -525,16 +545,20 @@ async def handle_run(chat, uid, code, seconds):
             log("RETRY with a new account after login issue")
 
         if not acc:
+            refund(uid, kind)
             await BOT.send(chat, (
                 "⚠️ <b>Account available nahi</b>\n%s\n"
                 "Pool khatam hai aur naya account bhi nahi bana.\n"
+                "Aapka quota wapas kar diya gaya hai.\n"
                 "Admin se refill karwayein: %s"
             ) % (LINE, CFG["contact"]), parse_mode="HTML")
             return
 
+        refunded = bool(reason and "protection" in reason.lower() and refund(uid, kind))
         text = fmt_run(acc, info, reason, seconds,
                        "admin (free)" if kind == "admin" else
-                       ("free run" if kind == "free" else "1 credit"))
+                       ("free run" if kind == "free" else "1 credit"),
+                       refunded=refunded)
         if msg:
             await BOT.edit(chat, msg["message_id"], text, parse_mode="HTML")
         else:

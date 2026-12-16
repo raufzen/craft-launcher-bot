@@ -660,6 +660,10 @@ def _major_login(open_id, at):
     }, timeout=30, verify=False)
     if r.status_code != 200:
         raise RuntimeError(f"MajorLogin HTTP {r.status_code}")
+    low = r.content.decode("latin1", "ignore").lower()
+    for word in ("protection bypass", "suspended", "account banned", "frozen"):
+        if word in low:
+            raise RuntimeError(f"MajorLogin: {word.title()} (OB56 protection)")
     return _extract_major(r.content)
 
 def _get_login_data(jwt, open_id):
